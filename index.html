@@ -893,9 +893,17 @@
                             </div>
                         </div>
 
-                        <div class="flex justify-end">
+                        <div id="scheduleUnsavedHint" class="hidden text-xs px-3.5 py-2.5 rounded-2xl border border-gold/55 bg-gold/15 text-goldLight flex items-center justify-between gap-2">
+                            <span>Есть несохранённые изменения графика</span>
+                            <span class="text-[11px] text-ivory/80">Нажмите сохранить</span>
+                        </div>
+
+                        <div class="flex items-center justify-between gap-3 pt-1">
                             <button type="button" onclick="resetDateOverride()" class="text-xs text-muted hover:text-goldLight underline">
                                 Сбросить настройки даты
+                            </button>
+                            <button type="button" id="saveScheduleChangesBtn" onclick="commitScheduleChanges()" class="btn-gold px-5 py-3 rounded-2xl text-xs font-bold uppercase tracking-wider shrink-0">
+                                Сохранить изменения графика
                             </button>
                         </div>
                     </div>
@@ -1180,6 +1188,7 @@
 
         function getDefaultState() {
             return {
+                updatedAt: 0,
                 pin: '1234',
                 syncUrl: DEFAULT_SYNC_URL,
                 hero: {
@@ -1534,6 +1543,9 @@
         function safeMergeState(base, incoming) {
             if (!incoming || typeof incoming !== 'object') return base;
             const merged = { ...base };
+            const baseTs = Number(base.updatedAt) || 0;
+            const incTs = Number(incoming.updatedAt) || 0;
+            const preferLocalSchedule = baseTs > incTs && baseTs > 0;
 
             if (typeof incoming.pin === 'string' && incoming.pin.length >= 4) {
                 merged.pin = incoming.pin;
@@ -1550,7 +1562,7 @@
                     fade: typeof incoming.hero.fade === 'number' ? incoming.hero.fade : base.hero.fade
                 };
             }
-            if (incoming.schedule && typeof incoming.schedule === 'object') {
+            if (incoming.schedule && typeof incoming.schedule === 'object' && !preferLocalSchedule) {
                 const mode = (incoming.schedule.mode === 'custom' || incoming.schedule.mode === 'manual_slots')
                     ? 'custom'
                     : 'workhours';
@@ -1566,6 +1578,9 @@
                         ? incoming.schedule.overrides
                         : base.schedule.overrides
                 };
+            }
+            if (!preferLocalSchedule && incTs > 0) {
+                merged.updatedAt = incTs;
             }
             if (Array.isArray(incoming.services) && incoming.services.length > 0) {
                 merged.services = incoming.services;
@@ -1694,9 +1709,27 @@
             }
         }
 
+        function syncScheduleToRemote() {
+            appState.updatedAt = Date.now();
+            saveLocalState();
+            return postToRemote({
+                action: 'schedule',
+                updatedAt: appState.updatedAt,
+                schedule: appState.schedule,
+                holidayMarkup: appState.holidayMarkup
+            });
+        }
+
         function syncStateToRemote() {
-            const { syncUrl, ...dataToSync } = appState;
-            return postToRemote({ action: 'sync', data: dataToSync });
+            appState.updatedAt = Date.now();
+            saveLocalState();
+            const { syncUrl, hero, portfolio, ...lightData } = appState;
+            const lightPortfolio = (portfolio || []).map(({ image, ...rest }) => rest);
+            return postToRemote({
+                action: 'sync',
+                updatedAt: appState.updatedAt,
+                data: { ...lightData, portfolio: lightPortfolio }
+            });
         }
 
         // =========================================================================
@@ -2783,10 +2816,92 @@
         }
 
         // --- Вкладка 2: График ---
+        const pendingScheduleChanges = {
+            modeChanged: false,
+            workhoursChanged: false,
+            overridesChangedDates: new Set(),
+            markupChanged: false
+        };
+
+        function markScheduleDirty(kind, dateIso = '') {
+            if (kind === 'mode') pendingScheduleChanges.modeChanged = true;
+            if (kind === 'workhours') pendingScheduleChanges.workhoursChanged = true;
+            if (kind === 'override' && dateIso) pendingScheduleChanges.overridesChangedDates.add(dateIso);
+            if (kind === 'markup') pendingScheduleChanges.markupChanged = true;
+
+            appState.updatedAt = Date.now();
+            saveLocalState();
+            updateScheduleDirtyIndicator();
+        }
+
+        function updateScheduleDirtyIndicator() {
+            const hint = document.getElementById('scheduleUnsavedHint');
+            const btn = document.getElementById('saveScheduleChangesBtn');
+            const hasDirty = pendingScheduleChanges.modeChanged
+                || pendingScheduleChanges.workhoursChanged
+                || pendingScheduleChanges.overridesChangedDates.size > 0
+                || pendingScheduleChanges.markupChanged;
+
+            if (hint) {
+                hint.classList.toggle('hidden', !hasDirty);
+                hint.classList.toggle('flex', hasDirty);
+            }
+            if (btn) {
+                btn.textContent = hasDirty ? 'Сохранить изменения графика •' : 'Сохранить изменения графика';
+            }
+        }
+
+        async function commitScheduleChanges() {
+            const changes = {};
+            if (pendingScheduleChanges.modeChanged) {
+                changes.mode = appState.schedule.mode;
+            }
+            if (pendingScheduleChanges.workhoursChanged) {
+                changes.workStart = appState.schedule.workStart;
+                changes.workEnd = appState.schedule.workEnd;
+                changes.step = appState.schedule.step;
+                changes.workingDays = appState.schedule.workingDays;
+            }
+            if (pendingScheduleChanges.overridesChangedDates.size > 0) {
+                const diffOverrides = {};
+                pendingScheduleChanges.overridesChangedDates.forEach(dIso => {
+                    diffOverrides[dIso] = appState.schedule.overrides[dIso] || null;
+                });
+                changes.overrides = diffOverrides;
+            }
+            if (pendingScheduleChanges.markupChanged) {
+                changes.holidayMarkup = appState.holidayMarkup;
+            }
+
+            if (Object.keys(changes).length === 0) {
+                changes.mode = appState.schedule.mode;
+                changes.workStart = appState.schedule.workStart;
+                changes.workEnd = appState.schedule.workEnd;
+                changes.step = appState.schedule.step;
+                changes.workingDays = appState.schedule.workingDays;
+            }
+
+            appState.updatedAt = Date.now();
+            saveLocalState();
+
+            const ok = await postToRemote({
+                action: 'schedule_patch',
+                updatedAt: appState.updatedAt,
+                changes: changes
+            });
+
+            pendingScheduleChanges.modeChanged = false;
+            pendingScheduleChanges.workhoursChanged = false;
+            pendingScheduleChanges.overridesChangedDates.clear();
+            pendingScheduleChanges.markupChanged = false;
+            updateScheduleDirtyIndicator();
+
+            showToast(ok ? 'Изменения графика отправлены' : 'Сохранено локально');
+        }
+
         function setScheduleMode(mode) {
             appState.schedule.mode = mode;
-            saveLocalState();
-            syncStateToRemote();
+            markScheduleDirty('mode');
             renderAdminSchedule();
             renderBookingSection();
             showToast(mode === 'custom' ? 'Режим: Только открытые окошки' : 'Режим: По рабочим часам');
@@ -2833,8 +2948,7 @@
                         } else {
                             appState.schedule.workingDays.push(dayIdx);
                         }
-                        saveLocalState();
-                        syncStateToRemote();
+                        markScheduleDirty('workhours');
                         renderAdminSchedule();
                         renderBookingSection();
                     });
@@ -2861,6 +2975,8 @@
             if (mkTp) mkTp.value = mk.type === 'fixed' ? 'fixed' : 'percent';
             if (mkVl) mkVl.value = mk.value ?? 15;
             if (mkLb) mkLb.value = mk.label || 'Предновогодний тариф';
+
+            updateScheduleDirtyIndicator();
         }
 
         function saveHolidayMarkupConfig() {
@@ -2880,10 +2996,9 @@
                 label: (mkLb && mkLb.value.trim()) || 'Предновогодний тариф'
             };
 
-            saveLocalState();
-            syncStateToRemote();
+            markScheduleDirty('markup');
             renderBookingSection();
-            showToast('Настройки автонаценки сохранены');
+            commitScheduleChanges();
         }
 
         function saveWorkingHoursConfig() {
@@ -2893,10 +3008,9 @@
             if (st && st.value) appState.schedule.workStart = st.value;
             if (en && en.value) appState.schedule.workEnd = en.value;
             if (step) appState.schedule.step = Number(step.value) || 30;
-            saveLocalState();
-            syncStateToRemote();
+            markScheduleDirty('workhours');
             renderBookingSection();
-            showToast('График сохранён');
+            commitScheduleChanges();
         }
 
         function renderOverrideForSelectedDate() {
@@ -2929,8 +3043,7 @@
                 chip.addEventListener('click', () => {
                     ov.slots = ov.slots.filter(s => s !== slot);
                     appState.schedule.overrides[iso] = ov;
-                    saveLocalState();
-                    syncStateToRemote();
+                    markScheduleDirty('override', iso);
                     renderOverrideForSelectedDate();
                     renderBookingSection();
                 });
@@ -2945,11 +3058,10 @@
             const ov = appState.schedule.overrides[iso] || { dayOff: false, slots: [] };
             ov.dayOff = !ov.dayOff;
             appState.schedule.overrides[iso] = ov;
-            saveLocalState();
-            syncStateToRemote();
+            markScheduleDirty('override', iso);
             renderOverrideForSelectedDate();
             renderBookingSection();
-            showToast(ov.dayOff ? 'День отмечен как выходной' : 'Выходной снят');
+            showToast(ov.dayOff ? 'День отмечен как выходной (нажмите сохранить)' : 'Выходной снят (нажмите сохранить)');
         }
 
         function addOverrideSlot(timeStr) {
@@ -2963,8 +3075,7 @@
                 ov.slots.sort();
             }
             appState.schedule.overrides[iso] = ov;
-            saveLocalState();
-            syncStateToRemote();
+            markScheduleDirty('override', iso);
             renderOverrideForSelectedDate();
             renderBookingSection();
         }
@@ -2977,12 +3088,12 @@
         function resetDateOverride() {
             const picker = document.getElementById('overrideDatePicker');
             if (!picker || !picker.value) return;
-            delete appState.schedule.overrides[picker.value];
-            saveLocalState();
-            syncStateToRemote();
+            const iso = picker.value;
+            delete appState.schedule.overrides[iso];
+            markScheduleDirty('override', iso);
             renderOverrideForSelectedDate();
             renderBookingSection();
-            showToast('Настройки даты сброшены');
+            showToast('Настройки даты сброшены (нажмите сохранить)');
         }
 
         // --- Вкладка 3: Прайс ---
@@ -3589,6 +3700,7 @@
         window.openAdminCabinet = openAdminCabinet;
         window.switchAdminTab = switchAdminTab;
         window.setScheduleMode = setScheduleMode;
+        window.commitScheduleChanges = commitScheduleChanges;
         window.openReviewModal = openReviewModal;
         window.clearSelectedPromo = clearSelectedPromo;
 
