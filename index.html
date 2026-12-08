@@ -336,6 +336,8 @@
 
                 <!-- Портрет мастера без рамок и арок -->
                 <img id="heroMasterImg"
+                     referrerpolicy="no-referrer"
+                     onerror="handleDriveImgError(this)"
                      alt="Мастер Elzida Berdykaeva"
                      class="hidden hero-photo-mask w-full h-full object-cover transition-opacity duration-500"
                      style="object-position: center 18%;">
@@ -1086,7 +1088,7 @@
                         </div>
 
                         <div class="relative w-full h-56 rounded-2xl overflow-hidden bg-obsidian border border-gold/25">
-                            <img id="adminHeroPreviewImg" alt=""
+                            <img id="adminHeroPreviewImg" referrerpolicy="no-referrer" onerror="handleDriveImgError(this)" alt=""
                                  class="hidden hero-photo-mask w-full h-full object-cover" style="object-position: center 18%;">
                             <div id="adminHeroPreviewEmpty" class="flex absolute inset-0 flex-col items-center justify-center text-center px-4 gap-2.5 bg-[radial-gradient(circle_at_50%_45%,rgba(230,194,122,0.10),transparent_70%)]">
                                 <div class="w-12 h-12 rounded-2xl border border-gold/35 bg-cardSoft flex items-center justify-center text-goldLight">
@@ -1107,6 +1109,11 @@
                             <span>Загрузить фото мастера с телефона</span>
                             <input type="file" id="adminHeroFileInput" accept="image/*" class="hidden">
                         </label>
+
+                        <button type="button" onclick="clearHeroPhoto()"
+                            class="w-full py-2.5 px-4 rounded-xl border border-rose-500/35 bg-obsidian/60 hover:bg-rose-500/15 text-rose-300 text-xs font-medium transition">
+                            Убрать фото мастера
+                        </button>
 
                         <div>
                             <div class="flex justify-between text-xs mb-1.5">
@@ -1144,6 +1151,16 @@
                                 Загрузить с сервера
                             </button>
                         </div>
+                    </div>
+
+                    <div class="glass-card rounded-3xl p-4 sm:p-5 space-y-3">
+                        <h3 class="font-serif text-2xl text-goldLight">Выгрузка фото на Google Диск</h3>
+                        <p class="text-xs text-muted leading-relaxed">
+                            Фотографии из кабинета автоматически сохраняются в папку «БЭЛЬ — Фото сайта» на вашем Google Диске и отображаются у всех клиентов. Если нужно обновить скрипт в Google Apps Script, скопируйте код ниже.
+                        </p>
+                        <button type="button" onclick="copyAppsScriptCode()" class="w-full py-3 rounded-xl border border-gold/45 bg-cardSoft text-goldLight text-xs font-semibold hover:bg-gold/15 transition">
+                            Скопировать код Apps Script (Code.gs)
+                        </button>
                     </div>
 
                     <div class="glass-card rounded-3xl p-4 sm:p-5 space-y-3">
@@ -1538,16 +1555,110 @@
         }
 
         // =========================================================================
-        // 3. ХРАНИЛИЩЕ И БЕЗОПАСНАЯ СИНХРОНИЗАЦИЯ С GOOGLE APPS SCRIPT
+        // 3. ХРАНИЛИЩЕ, GOOGLE ДИСК И БЕЗОПАСНАЯ СИНХРОНИЗАЦИЯ С APPS SCRIPT
         // =========================================================================
+        function isRemoteImageUrl(src) {
+            return typeof src === 'string' && /^https?:\/\//i.test(src.trim());
+        }
+
+        function extractGoogleDriveFileId(url) {
+            if (typeof url !== 'string') return '';
+            const patterns = [
+                /lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]+)/,
+                /drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/,
+                /drive\.google\.com\/(?:open|uc|thumbnail)\?[^#]*id=([a-zA-Z0-9_-]+)/
+            ];
+            for (const re of patterns) {
+                const m = url.match(re);
+                if (m && m[1]) return m[1];
+            }
+            return '';
+        }
+
+        function normalizeImageUrl(url) {
+            if (typeof url !== 'string') return '';
+            const trimmed = url.trim();
+            const fileId = extractGoogleDriveFileId(trimmed);
+            if (fileId) {
+                return `https://lh3.googleusercontent.com/d/${fileId}=w1200`;
+            }
+            return trimmed;
+        }
+
+        function handleDriveImgError(imgEl) {
+            if (!imgEl || !imgEl.src) return;
+            const fileId = extractGoogleDriveFileId(imgEl.src);
+            if (!fileId) return;
+            const step = Number(imgEl.dataset.fallbackStep || 0);
+            if (step === 0) {
+                imgEl.dataset.fallbackStep = '1';
+                imgEl.src = `https://drive.google.com/thumbnail?id=${fileId}&sz=w1200`;
+            } else if (step === 1) {
+                imgEl.dataset.fallbackStep = '2';
+                imgEl.src = `https://drive.google.com/uc?export=view&id=${fileId}`;
+            }
+        }
+        window.handleDriveImgError = handleDriveImgError;
+
+        function buildSyncableData() {
+            const { syncUrl, ...rest } = appState;
+            const cleanHero = {
+                posY: typeof rest.hero?.posY === 'number' ? rest.hero.posY : 18,
+                fade: typeof rest.hero?.fade === 'number' ? rest.hero.fade : 55,
+                image: isRemoteImageUrl(rest.hero?.image) ? normalizeImageUrl(rest.hero.image) : ''
+            };
+            const cleanPortfolio = (rest.portfolio || []).map(item => ({
+                ...item,
+                image: isRemoteImageUrl(item.image) ? normalizeImageUrl(item.image) : ''
+            }));
+            return {
+                ...rest,
+                hero: cleanHero,
+                portfolio: cleanPortfolio
+            };
+        }
+
+        async function uploadImageToDrive(dataUrl, prefix = 'photo') {
+            const url = getActiveSyncUrl();
+            if (!url || typeof fetch !== 'function' || !dataUrl || !dataUrl.startsWith('data:image/')) {
+                return '';
+            }
+            try {
+                const mimeMatch = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+                const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+                const base64 = dataUrl.replace(/^data:[^;]+;base64,/, '');
+
+                const res = await fetchWithTimeout(url, {
+                    method: 'POST',
+                    redirect: 'follow',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({
+                        action: 'uploadImage',
+                        prefix: prefix,
+                        mimeType: mimeType,
+                        base64: base64
+                    })
+                }, 25000);
+
+                if (!res.ok) return '';
+                const json = await res.json();
+                if (json && json.ok && typeof json.url === 'string' && json.url.startsWith('http')) {
+                    return normalizeImageUrl(json.url);
+                }
+                return '';
+            } catch (_) {
+                return '';
+            }
+        }
+
         function safeMergeState(base, incoming) {
             if (!incoming || typeof incoming !== 'object') return base;
             const merged = { ...base };
             const baseTs = Number(base.updatedAt) || 0;
             const incTs = Number(incoming.updatedAt) || 0;
-            const preferLocalSchedule = baseTs > incTs && baseTs > 0;
+            const preferLocal = baseTs > incTs && baseTs > 0;
 
-            if (typeof incoming.pin === 'string' && incoming.pin.length >= 4) {
+            if (typeof incoming.pin === 'string' && incoming.pin.length >= 4 && !preferLocal) {
                 merged.pin = incoming.pin;
             }
             if (typeof incoming.syncUrl === 'string' && incoming.syncUrl.trim().startsWith('http')) {
@@ -1555,14 +1666,15 @@
             } else if (typeof incoming.apiUrl === 'string' && incoming.apiUrl.trim().startsWith('http')) {
                 merged.syncUrl = incoming.apiUrl.trim();
             }
-            if (incoming.hero && typeof incoming.hero === 'object') {
+            if (incoming.hero && typeof incoming.hero === 'object' && !preferLocal) {
+                const incHeroImg = typeof incoming.hero.image === 'string' ? normalizeImageUrl(incoming.hero.image) : '';
                 merged.hero = {
-                    image: typeof incoming.hero.image === 'string' ? incoming.hero.image : base.hero.image,
+                    image: typeof incoming.hero.image === 'string' ? incHeroImg : base.hero.image,
                     posY: typeof incoming.hero.posY === 'number' ? incoming.hero.posY : base.hero.posY,
                     fade: typeof incoming.hero.fade === 'number' ? incoming.hero.fade : base.hero.fade
                 };
             }
-            if (incoming.schedule && typeof incoming.schedule === 'object' && !preferLocalSchedule) {
+            if (incoming.schedule && typeof incoming.schedule === 'object' && !preferLocal) {
                 const mode = (incoming.schedule.mode === 'custom' || incoming.schedule.mode === 'manual_slots')
                     ? 'custom'
                     : 'workhours';
@@ -1579,25 +1691,28 @@
                         : base.schedule.overrides
                 };
             }
-            if (!preferLocalSchedule && incTs > 0) {
+            if (!preferLocal && incTs > 0) {
                 merged.updatedAt = incTs;
             }
-            if (Array.isArray(incoming.services) && incoming.services.length > 0) {
+            if (Array.isArray(incoming.services) && incoming.services.length > 0 && !preferLocal) {
                 merged.services = incoming.services;
             }
-            if (Array.isArray(incoming.promos) && incoming.promos.length > 0) {
+            if (Array.isArray(incoming.promos) && incoming.promos.length > 0 && !preferLocal) {
                 merged.promos = incoming.promos;
             }
-            if (Array.isArray(incoming.portfolio) && incoming.portfolio.length > 0) {
-                merged.portfolio = incoming.portfolio;
+            if (Array.isArray(incoming.portfolio) && incoming.portfolio.length > 0 && !preferLocal) {
+                merged.portfolio = incoming.portfolio.map(item => ({
+                    ...item,
+                    image: typeof item.image === 'string' ? normalizeImageUrl(item.image) : ''
+                }));
             }
-            if (Array.isArray(incoming.reviews) && incoming.reviews.length > 0) {
+            if (Array.isArray(incoming.reviews) && incoming.reviews.length > 0 && !preferLocal) {
                 merged.reviews = incoming.reviews;
             }
             if (Array.isArray(incoming.bookings)) {
                 merged.bookings = incoming.bookings;
             }
-            if (incoming.holidayMarkup && typeof incoming.holidayMarkup === 'object') {
+            if (incoming.holidayMarkup && typeof incoming.holidayMarkup === 'object' && !preferLocal) {
                 merged.holidayMarkup = {
                     enabled: Boolean(incoming.holidayMarkup.enabled),
                     startDate: typeof incoming.holidayMarkup.startDate === 'string' && incoming.holidayMarkup.startDate ? incoming.holidayMarkup.startDate : base.holidayMarkup.startDate,
@@ -1723,12 +1838,10 @@
         function syncStateToRemote() {
             appState.updatedAt = Date.now();
             saveLocalState();
-            const { syncUrl, hero, portfolio, ...lightData } = appState;
-            const lightPortfolio = (portfolio || []).map(({ image, ...rest }) => rest);
             return postToRemote({
                 action: 'sync',
                 updatedAt: appState.updatedAt,
-                data: { ...lightData, portfolio: lightPortfolio }
+                data: buildSyncableData()
             });
         }
 
@@ -2072,7 +2185,7 @@
                     const hasPhoto = Boolean(item.image && item.image.length > 10);
                     const mediaHtml = hasPhoto
                         ? `<div class="relative w-full aspect-[4/5] bg-obsidian overflow-hidden">
-                               <img src="${item.image}" alt="${escapeHtml(item.caption)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-500">
+                               <img src="${item.image}" referrerpolicy="no-referrer" onerror="handleDriveImgError(this)" alt="${escapeHtml(item.caption)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-500">
                                <span class="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full bg-obsidian/80 backdrop-blur-sm border border-gold/40 text-[10px] text-goldLight font-medium">${escapeHtml(item.category)}</span>
                            </div>`
                         : `<div class="relative w-full aspect-[4/5] bg-[radial-gradient(circle_at_50%_40%,rgba(230,194,122,0.14)_0%,rgba(14,12,10,0.96)_72%)] flex flex-col items-center justify-center p-4 text-center">
@@ -2168,7 +2281,7 @@
 
             const hasPhoto = Boolean(item.image && item.image.length > 10);
             if (hasPhoto) {
-                media.innerHTML = `<img src="${item.image}" alt="${escapeHtml(item.caption)}" class="w-full max-h-[68vh] object-contain">`;
+                media.innerHTML = `<img src="${item.image}" referrerpolicy="no-referrer" onerror="handleDriveImgError(this)" alt="${escapeHtml(item.caption)}" class="w-full max-h-[68vh] object-contain">`;
             } else {
                 media.innerHTML = `
                     <div class="py-12 px-6 flex flex-col items-center justify-center text-center">
@@ -3269,7 +3382,7 @@
                 card.innerHTML = `
                     <div class="relative aspect-square bg-obsidian flex items-center justify-center overflow-hidden">
                         ${hasPhoto
-                            ? `<img src="${item.image}" alt="" class="w-full h-full object-cover">`
+                            ? `<img src="${item.image}" referrerpolicy="no-referrer" onerror="handleDriveImgError(this)" alt="" class="w-full h-full object-cover">`
                             : `<div class="opacity-70">${getPortfolioPlaceholderSvg(item.icon)}</div>`}
                         <button type="button" data-del="${escapeHtml(item.id)}"
                             class="absolute top-2 right-2 w-7 h-7 rounded-full bg-obsidian/85 border border-rose-500/50 text-rose-300 text-xs flex items-center justify-center">
@@ -3304,9 +3417,10 @@
             const caption = document.getElementById('portCaptionInput').value.trim() || category;
             if (!ui.pendingPortfolioImage) return showToast('Сначала выберите фото из галереи');
 
-            const finalizePublish = (finalImage) => {
+            const finalizePublish = async (finalImage) => {
+                const newId = 'pt_' + Date.now();
                 appState.portfolio.unshift({
-                    id: 'pt_' + Date.now(),
+                    id: newId,
                     category,
                     caption,
                     image: finalImage,
@@ -3322,11 +3436,24 @@
                 document.getElementById('portUploadPreviewWrap').classList.remove('flex');
                 document.getElementById('portFileLabel').textContent = 'Выбрать фото из галереи';
 
+                appState.updatedAt = Date.now();
                 saveLocalState();
-                syncStateToRemote();
                 renderAdminPortfolio();
                 renderPortfolio();
-                showToast('Работа добавлена в портфолио');
+                showToast('Выгружаем фото на Google Диск...');
+
+                const driveUrl = await uploadImageToDrive(finalImage, 'portfolio');
+                if (driveUrl) {
+                    const target = appState.portfolio.find(p => p.id === newId);
+                    if (target) target.image = driveUrl;
+                    await syncStateToRemote();
+                    renderAdminPortfolio();
+                    renderPortfolio();
+                    showToast('✓ Фото добавлено на Google Диск и видно всем клиентам');
+                } else {
+                    await syncStateToRemote();
+                    showToast('Сохранено локально. Обновите код Apps Script для выгрузки на Диск');
+                }
             };
 
             rotateDataUrl(ui.pendingPortfolioImage, ui.pendingPortfolioRotation, finalizePublish);
@@ -3491,11 +3618,9 @@
 
                     appState.bookings.push(booking);
                     saveLocalState();
-                    const { syncUrl, hero, portfolio, ...lightData } = appState;
-                    const lightPortfolio = (portfolio || []).map(({ image, ...rest }) => rest);
                     postToRemote({
                         action: 'booking',
-                        data: { ...lightData, portfolio: lightPortfolio },
+                        data: buildSyncableData(),
                         booking: {
                             ...booking,
                             service: combinedServiceName,
@@ -3609,18 +3734,29 @@
                 });
             }
 
-            // Загрузка фото мастера в шапку (сжатие до 900px, JPEG 0.78)
+            // Загрузка фото мастера в шапку (сжатие до 900px + выгрузка на Google Диск)
             const heroFileInput = document.getElementById('adminHeroFileInput');
             if (heroFileInput) {
                 heroFileInput.addEventListener('change', (e) => {
                     const file = e.target.files && e.target.files[0];
                     if (!file) return;
-                    compressImageFile(file, 900, 0.78, (dataUrl) => {
+                    compressImageFile(file, 900, 0.78, async (dataUrl) => {
                         appState.hero.image = dataUrl;
+                        appState.updatedAt = Date.now();
                         saveLocalState();
-                        syncStateToRemote();
                         applyHeroAppearance();
-                        showToast('Фото мастера обновлено');
+                        showToast('Выгружаем фото мастера на Google Диск...');
+
+                        const driveUrl = await uploadImageToDrive(dataUrl, 'hero');
+                        if (driveUrl) {
+                            appState.hero.image = driveUrl;
+                            await syncStateToRemote();
+                            applyHeroAppearance();
+                            showToast('✓ Фото мастера сохранено на Google Диск и видно клиентам');
+                        } else {
+                            await syncStateToRemote();
+                            showToast('Показано локально. Обновите код Apps Script для выгрузки на Диск');
+                        }
                     });
                     e.target.value = '';
                 });
@@ -3693,6 +3829,36 @@
             try { renderReviews(); } catch (_) {}
         }
 
+
+        function clearHeroPhoto() {
+            appState.hero.image = '';
+            saveLocalState();
+            syncStateToRemote();
+            applyHeroAppearance();
+            showToast('Фото мастера убрано');
+        }
+
+        const EMBEDDED_APPS_SCRIPT_CODE = "/**\n * Google Apps Script \u0434\u043b\u044f \u0441\u0430\u0439\u0442\u0430 \u0441\u0442\u0443\u0434\u0438\u0438 \u00ab\u0411\u042d\u041b\u042c\u00bb\n * \u041f\u043e\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0435\u0442:\n *  - \u0412\u044b\u0433\u0440\u0443\u0437\u043a\u0443 \u0444\u043e\u0442\u043e (\u0448\u0430\u043f\u043a\u0430 \u043c\u0430\u0441\u0442\u0435\u0440\u0430 \u0438 \u043f\u043e\u0440\u0442\u0444\u043e\u043b\u0438\u043e) \u0432 \u043f\u0430\u043f\u043a\u0443 \u00ab\u0411\u042d\u041b\u042c \u2014 \u0424\u043e\u0442\u043e \u0441\u0430\u0439\u0442\u0430\u00bb \u043d\u0430 Google \u0414\u0438\u0441\u043a\u0435\n *  - \u0421\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435 \u0438 \u0441\u0438\u043d\u0445\u0440\u043e\u043d\u0438\u0437\u0430\u0446\u0438\u044e \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a, \u043f\u0440\u0430\u0439\u0441\u0430, \u0430\u043a\u0446\u0438\u0439, \u043e\u0442\u0437\u044b\u0432\u043e\u0432, \u043f\u043e\u0440\u0442\u0444\u043e\u043b\u0438\u043e \u0438 \u0433\u0440\u0430\u0444\u0438\u043a\u0430\n *  - \u0410\u0432\u0442\u043e\u043c\u0430\u0442\u0438\u0447\u0435\u0441\u043a\u0443\u044e \u0437\u0430\u043f\u0438\u0441\u044c \u043a\u043b\u0438\u0435\u043d\u0442\u043e\u0432 \u0432 Google \u041a\u0430\u043b\u0435\u043d\u0434\u0430\u0440\u044c \u0438 \u0442\u0430\u0431\u043b\u0438\u0446\u0443 \u00ab\u0417\u0430\u043f\u0438\u0441\u0438\u00bb\n */\n\nconst DRIVE_FOLDER_NAME = '\u0411\u042d\u041b\u042c \u2014 \u0424\u043e\u0442\u043e \u0441\u0430\u0439\u0442\u0430';\nconst STATE_PROP_KEY = 'BEL_SITE_STATE_V1';\n\nfunction doGet(e) {\n  try {\n    const state = loadStoredState();\n    return jsonResponse({ ok: true, data: state });\n  } catch (err) {\n    return jsonResponse({ ok: false, error: String(err) });\n  }\n}\n\nfunction doPost(e) {\n  try {\n    const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';\n    const payload = JSON.parse(raw);\n    const action = payload.action || 'sync';\n\n    // 1. \u0417\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u0444\u043e\u0442\u043e \u043d\u0430 Google \u0414\u0438\u0441\u043a\n    if (action === 'uploadImage') {\n      const base64 = String(payload.base64 || '').replace(/^data:[^;]+;base64,/, '');\n      if (!base64) {\n        return jsonResponse({ ok: false, error: 'Empty base64 image' });\n      }\n      const mimeType = payload.mimeType || 'image/jpeg';\n      const prefix = payload.prefix || 'photo';\n      const ext = mimeType.indexOf('png') !== -1 ? 'png' : 'jpg';\n      const fileName = prefix + '_' + new Date().getTime() + '.' + ext;\n\n      const folder = getOrCreatePhotosFolder();\n      const bytes = Utilities.base64Decode(base64);\n      const blob = Utilities.newBlob(bytes, mimeType, fileName);\n      const file = folder.createFile(blob);\n\n      // \u041e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u043c \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440 \u043f\u043e \u0441\u0441\u044b\u043b\u043a\u0435, \u0447\u0442\u043e\u0431\u044b \u0444\u043e\u0442\u043e \u043e\u0442\u043e\u0431\u0440\u0430\u0436\u0430\u043b\u043e\u0441\u044c \u0443 \u0432\u0441\u0435\u0445 \u043a\u043b\u0438\u0435\u043d\u0442\u043e\u0432\n      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);\n\n      const fileId = file.getId();\n      const url = 'https://lh3.googleusercontent.com/d/' + fileId + '=w1200';\n\n      return jsonResponse({\n        ok: true,\n        fileId: fileId,\n        url: url\n      });\n    }\n\n    // 2. \u041f\u043e\u043b\u043d\u0430\u044f \u0441\u0438\u043d\u0445\u0440\u043e\u043d\u0438\u0437\u0430\u0446\u0438\u044f \u0441\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u044f \u0441\u0430\u0439\u0442\u0430\n    if (action === 'sync') {\n      const current = loadStoredState();\n      const incoming = payload.data || {};\n      const next = mergeServerState(current, incoming, payload.updatedAt);\n      saveStoredState(next);\n      return jsonResponse({ ok: true, updatedAt: next.updatedAt });\n    }\n\n    // 3. \u0421\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435 \u0433\u0440\u0430\u0444\u0438\u043a\u0430 \u0438 \u043f\u0440\u0430\u0437\u0434\u043d\u0438\u0447\u043d\u043e\u0439 \u043d\u0430\u0446\u0435\u043d\u043a\u0438\n    if (action === 'schedule') {\n      const current = loadStoredState();\n      if (payload.schedule) current.schedule = payload.schedule;\n      if (payload.holidayMarkup) current.holidayMarkup = payload.holidayMarkup;\n      current.updatedAt = Number(payload.updatedAt) || new Date().getTime();\n      saveStoredState(current);\n      return jsonResponse({ ok: true, updatedAt: current.updatedAt });\n    }\n\n    // 4. \u0422\u043e\u0447\u0435\u0447\u043d\u043e\u0435 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0433\u0440\u0430\u0444\u0438\u043a\u0430\n    if (action === 'schedule_patch') {\n      const current = loadStoredState();\n      if (!current.schedule) current.schedule = {};\n      const ch = payload.changes || {};\n      if (ch.mode !== undefined) current.schedule.mode = ch.mode;\n      if (ch.workStart !== undefined) current.schedule.workStart = ch.workStart;\n      if (ch.workEnd !== undefined) current.schedule.workEnd = ch.workEnd;\n      if (ch.step !== undefined) current.schedule.step = ch.step;\n      if (ch.workingDays !== undefined) current.schedule.workingDays = ch.workingDays;\n      if (ch.overrides && typeof ch.overrides === 'object') {\n        if (!current.schedule.overrides) current.schedule.overrides = {};\n        Object.keys(ch.overrides).forEach(function(dateKey) {\n          if (ch.overrides[dateKey] === null) {\n            delete current.schedule.overrides[dateKey];\n          } else {\n            current.schedule.overrides[dateKey] = ch.overrides[dateKey];\n          }\n        });\n      }\n      if (ch.holidayMarkup) current.holidayMarkup = ch.holidayMarkup;\n      current.updatedAt = Number(payload.updatedAt) || new Date().getTime();\n      saveStoredState(current);\n      return jsonResponse({ ok: true, updatedAt: current.updatedAt });\n    }\n\n    // 5. \u041d\u043e\u0432\u0430\u044f \u043e\u043d\u043b\u0430\u0439\u043d-\u0437\u0430\u043f\u0438\u0441\u044c \u043a\u043b\u0438\u0435\u043d\u0442\u0430 + \u0441\u043e\u0431\u044b\u0442\u0438\u0435 \u0432 Google \u041a\u0430\u043b\u0435\u043d\u0434\u0430\u0440\u044c\n    if (action === 'booking') {\n      const current = loadStoredState();\n      const incoming = payload.data || {};\n      const next = mergeServerState(current, incoming, incoming.updatedAt);\n\n      if (payload.booking) {\n        if (!Array.isArray(next.bookings)) next.bookings = [];\n        const exists = next.bookings.some(function(b) { return b.id === payload.booking.id; });\n        if (!exists) {\n          next.bookings.push(payload.booking);\n        }\n        createCalendarBookingEvent(payload.booking);\n        appendBookingRowToSheet(payload.booking);\n      }\n\n      saveStoredState(next);\n      return jsonResponse({ ok: true });\n    }\n\n    return jsonResponse({ ok: false, error: 'Unknown action: ' + action });\n  } catch (err) {\n    return jsonResponse({ ok: false, error: String(err) });\n  }\n}\n\nfunction getOrCreatePhotosFolder() {\n  const folders = DriveApp.getFoldersByName(DRIVE_FOLDER_NAME);\n  if (folders.hasNext()) {\n    return folders.next();\n  }\n  const folder = DriveApp.createFolder(DRIVE_FOLDER_NAME);\n  folder.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);\n  return folder;\n}\n\nfunction loadStoredState() {\n  const props = PropertiesService.getScriptProperties();\n  const raw = props.getProperty(STATE_PROP_KEY);\n  if (raw) {\n    try {\n      return JSON.parse(raw);\n    } catch (_) {}\n  }\n\n  // \u0420\u0435\u0437\u0435\u0440\u0432\u043d\u043e\u0435 \u0447\u0442\u0435\u043d\u0438\u0435 \u0438\u0437 \u043f\u0440\u0438\u0432\u044f\u0437\u0430\u043d\u043d\u043e\u0439 \u0442\u0430\u0431\u043b\u0438\u0446\u044b (\u0435\u0441\u043b\u0438 \u0441\u043a\u0440\u0438\u043f\u0442 \u043f\u0440\u0438\u0432\u044f\u0437\u0430\u043d \u043a Google \u0422\u0430\u0431\u043b\u0438\u0446\u0435)\n  try {\n    const ss = SpreadsheetApp.getActiveSpreadsheet();\n    if (ss) {\n      const sheetNames = ['SiteData', 'State', 'Data'];\n      for (let i = 0; i < sheetNames.length; i++) {\n        const sh = ss.getSheetByName(sheetNames[i]);\n        if (sh) {\n          const val = sh.getRange('A1').getValue();\n          if (val && typeof val === 'string' && val.trim().charAt(0) === '{') {\n            return JSON.parse(val);\n          }\n        }\n      }\n    }\n  } catch (_) {}\n\n  return {};\n}\n\nfunction saveStoredState(state) {\n  const json = JSON.stringify(state || {});\n  const props = PropertiesService.getScriptProperties();\n  props.setProperty(STATE_PROP_KEY, json);\n\n  // \u0417\u0435\u0440\u043a\u0430\u043b\u0438\u0440\u0443\u0435\u043c \u0432 \u043b\u0438\u0441\u0442 SiteData, \u0435\u0441\u043b\u0438 \u0441\u043a\u0440\u0438\u043f\u0442 \u043f\u0440\u0438\u0432\u044f\u0437\u0430\u043d \u043a \u0442\u0430\u0431\u043b\u0438\u0446\u0435 (\u0432 \u043f\u0440\u0435\u0434\u0435\u043b\u0430\u0445 \u043b\u0438\u043c\u0438\u0442\u0430 48 000 \u0441\u0438\u043c\u0432\u043e\u043b\u043e\u0432)\n  try {\n    const ss = SpreadsheetApp.getActiveSpreadsheet();\n    if (ss && json.length < 48000) {\n      let sh = ss.getSheetByName('SiteData');\n      if (!sh) sh = ss.insertSheet('SiteData');\n      sh.getRange('A1').setValue(json);\n    }\n  } catch (_) {}\n}\n\nfunction mergeServerState(current, incoming, incomingTs) {\n  const base = (current && typeof current === 'object') ? current : {};\n  const inc = (incoming && typeof incoming === 'object') ? incoming : {};\n  const merged = Object.assign({}, base, inc);\n\n  // \u0421\u043e\u0445\u0440\u0430\u043d\u044f\u0435\u043c \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u044e\u0449\u0438\u0435 \u0441\u0441\u044b\u043b\u043a\u0438 \u043d\u0430 \u0444\u043e\u0442\u043e, \u0435\u0441\u043b\u0438 \u0432 \u043d\u043e\u0432\u043e\u043c \u043f\u0430\u043a\u0435\u0442\u0435 \u0444\u043e\u0442\u043e \u043d\u0435 \u043f\u0435\u0440\u0435\u0437\u0430\u043f\u0438\u0441\u044b\u0432\u0430\u043b\u0438\u0441\u044c\n  if (base.hero && base.hero.image && (!inc.hero || !inc.hero.image)) {\n    if (!inc.hero || inc.hero.image !== '') {\n      merged.hero = Object.assign({}, inc.hero || {}, { image: base.hero.image });\n    }\n  }\n\n  merged.updatedAt = Number(incomingTs) || Number(inc.updatedAt) || new Date().getTime();\n  return merged;\n}\n\nfunction createCalendarBookingEvent(booking) {\n  try {\n    if (!booking || !booking.date || !booking.time) return;\n    const parts = String(booking.date).split('-').map(Number);\n    const timeParts = String(booking.time).split(':').map(Number);\n    if (parts.length < 3 || timeParts.length < 2) return;\n\n    const start = new Date(parts[0], parts[1] - 1, parts[2], timeParts[0], timeParts[1], 0);\n    const durationMin = Number(booking.duration) || 60;\n    const end = new Date(start.getTime() + durationMin * 60000);\n\n    const service = booking.serviceName || booking.service || '\u0423\u0441\u043b\u0443\u0433\u0430';\n    const client = booking.clientName || booking.name || '\u041a\u043b\u0438\u0435\u043d\u0442';\n    const phone = booking.clientPhone || booking.phone || '';\n    const price = booking.price ? (booking.price + ' \u20bd') : '';\n    const promo = booking.promo ? ('\u0410\u043a\u0446\u0438\u044f: ' + booking.promo + '\\n') : '';\n    const comment = booking.comment ? ('\u041a\u043e\u043c\u043c\u0435\u043d\u0442\u0430\u0440\u0438\u0439: ' + booking.comment + '\\n') : '';\n\n    const title = '\u0411\u042d\u041b\u042c: ' + service + ' \u2014 ' + client;\n    const desc =\n      '\u041a\u043b\u0438\u0435\u043d\u0442: ' + client + '\\n' +\n      '\u0422\u0435\u043b\u0435\u0444\u043e\u043d: ' + phone + '\\n' +\n      '\u0423\u0441\u043b\u0443\u0433\u0430: ' + service + '\\n' +\n      (price ? ('\u0421\u0442\u043e\u0438\u043c\u043e\u0441\u0442\u044c: ' + price + '\\n') : '') +\n      promo +\n      comment;\n\n    CalendarApp.getDefaultCalendar().createEvent(title, start, end, {\n      description: desc\n    });\n  } catch (_) {}\n}\n\nfunction appendBookingRowToSheet(booking) {\n  try {\n    const ss = SpreadsheetApp.getActiveSpreadsheet();\n    if (!ss || !booking) return;\n    let sh = ss.getSheetByName('\u0417\u0430\u043f\u0438\u0441\u0438');\n    if (!sh) {\n      sh = ss.insertSheet('\u0417\u0430\u043f\u0438\u0441\u0438');\n      sh.appendRow(['\u0414\u0430\u0442\u0430 \u0441\u043e\u0437\u0434\u0430\u043d\u0438\u044f', '\u0414\u0430\u0442\u0430 \u0432\u0438\u0437\u0438\u0442\u0430', '\u0412\u0440\u0435\u043c\u044f', '\u0423\u0441\u043b\u0443\u0433\u0430', '\u041a\u043b\u0438\u0435\u043d\u0442', '\u0422\u0435\u043b\u0435\u0444\u043e\u043d', '\u0421\u0442\u043e\u0438\u043c\u043e\u0441\u0442\u044c', '\u0410\u043a\u0446\u0438\u044f', '\u041a\u043e\u043c\u043c\u0435\u043d\u0442\u0430\u0440\u0438\u0439']);\n    }\n    sh.appendRow([\n      new Date(),\n      booking.date || '',\n      booking.time || '',\n      booking.serviceName || booking.service || '',\n      booking.clientName || booking.name || '',\n      booking.clientPhone || booking.phone || '',\n      booking.price || '',\n      booking.promo || '',\n      booking.comment || ''\n    ]);\n  } catch (_) {}\n}\n\nfunction jsonResponse(obj) {\n  return ContentService\n    .createTextOutput(JSON.stringify(obj))\n    .setMimeType(ContentService.MimeType.JSON);\n}";
+
+        async function copyAppsScriptCode() {
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(EMBEDDED_APPS_SCRIPT_CODE);
+                    showToast('✓ Код Apps Script скопирован в буфер обмена');
+                    return;
+                }
+            } catch (_) {}
+            const ta = document.createElement('textarea');
+            ta.value = EMBEDDED_APPS_SCRIPT_CODE;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            showToast('✓ Код Apps Script скопирован');
+        }
+
+        window.clearHeroPhoto = clearHeroPhoto;
+        window.copyAppsScriptCode = copyAppsScriptCode;
 
         window.openModal = openModal;
         window.closeModal = closeModal;
